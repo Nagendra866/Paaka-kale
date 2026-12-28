@@ -1,0 +1,15 @@
+{
+  "name": "paka-kale-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "dev": "node --use-system-ca --watch src/index.js",
+    "start": "node --use-system-ca src/index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "nodemailer": "^11.4.1"
+  }
+}
