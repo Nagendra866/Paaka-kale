@@ -5,7 +5,19 @@ A full-stack web application for ordering traditional **Siridhanya (5 Positive M
 ## Tech Stack
 - **Frontend:** React 18, Vite, Tailwind CSS, React Router, Lucide Icons, `qrcode.react` (live scannable NPCI UPI QR codes)
 - **Backend:** Node.js, Express
-- **Database:** Built-in SQLite (`node:sqlite` — stored locally at `server/data/pakakale.db`, zero native compilation required)
+- **Database:** Hosted PostgreSQL (`pg` + `@vercel/functions` pool attachment via `DATABASE_URL` / `POSTGRES_URL`) in production/Vercel, with automatic local SQLite (`node:sqlite` at `server/data/pakakale.db`) fallback when `DATABASE_URL` is not set.
+
+## Deploying to Vercel
+
+### Option A: Single Vercel Project (Recommended — connects `client` and `server` automatically)
+1. Import the repository root (`./`) into Vercel (do not set Root Directory to `client` or `server`).
+2. Add a hosted Postgres database from **Vercel Marketplace** (e.g., **Neon** or **Prisma Postgres**) so `DATABASE_URL` is automatically injected.
+3. Deploy — [vercel.json](file:///vercel.json) builds `client/dist`, routes `/api/*` to [api/index.js](file:///api/index.js), and serves the React SPA.
+
+### Option B: Separate `client` and `server` Vercel Projects
+1. **Server project:** Import the repo with **Root Directory** set to `server`, connect your Marketplace Postgres (`DATABASE_URL`), and deploy.
+2. **Client project:** Import the repo with **Root Directory** set to `client`, add environment variable `VITE_API_URL=https://your-server-project.vercel.app`, and deploy.
+3. *(Optional)* Set `CLIENT_URL=https://your-client-project.vercel.app` in the server project to restrict CORS to your frontend domain.
 
 ## Key Features
 - **Separate Customer & Admin Portals:**

@@ -14,6 +14,8 @@ server/data/
 # Environment & logs
 .env
 .env.*
+!.env.example
+.vercel
 *.log
 npm-debug.log*
 

@@ -1,19 +1,70 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { Pool } = require('pg');
+const { attachDatabasePool } = require('@vercel/functions');
 
-const dataDir = path.join(__dirname, '..', 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+const CONNECTION_STRING =
+  process.env.DATABASE_URL_POOLED || process.env.DATABASE_URL || process.env.POSTGRES_URL || '';
+const isPostgres = Boolean(CONNECTION_STRING);
+
+let pool = null;
+let sqliteDb = null;
+
+if (isPostgres) {
+  const isLocalPg =
+    CONNECTION_STRING.includes('localhost') ||
+    CONNECTION_STRING.includes('127.0.0.1') ||
+    CONNECTION_STRING.includes('sslmode=disable');
+  pool = new Pool({
+    connectionString: CONNECTION_STRING,
+    ssl: isLocalPg ? false : { rejectUnauthorized: false },
+  });
+  attachDatabasePool(pool);
+} else {
+  if (process.env.VERCEL) {
+    throw new Error(
+      'Missing DATABASE_URL (or POSTGRES_URL) environment variable. Connect Neon Postgres or another Postgres database in Vercel Storage.'
+    );
+  }
+  const { DatabaseSync } = require('node:sqlite');
+  const dataDir = path.join(__dirname, '..', 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const dbPath = path.join(dataDir, 'pakakale.db');
+  sqliteDb = new DatabaseSync(dbPath);
+  sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  sqliteDb.exec('PRAGMA journal_mode = WAL;');
 }
 
-const dbPath = path.join(dataDir, 'pakakale.db');
-const db = new DatabaseSync(dbPath);
+function sqlNow() {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
 
-// Enable foreign keys and WAL for solid concurrent reads
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA journal_mode = WAL;');
+function toPgSql(sql) {
+  let idx = 0;
+  let inSingleQuote = false;
+  let out = '';
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      idx += 1;
+      out += `$${idx}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -30,8 +81,207 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, original);
 }
 
-function initSchema() {
-  db.exec(`
+async function rawAll(client, sql, params = []) {
+  if (isPostgres) {
+    const res = await client.query(toPgSql(sql), params);
+    return res.rows;
+  }
+  return sqliteDb.prepare(sql).all(...params);
+}
+
+async function rawGet(client, sql, params = []) {
+  const rows = await rawAll(client, sql, params);
+  return rows[0] || null;
+}
+
+async function rawRun(client, sql, params = []) {
+  if (isPostgres) {
+    const res = await client.query(toPgSql(sql), params);
+    return { rowCount: res.rowCount || 0 };
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return { rowCount: Number(info.changes || 0) };
+}
+
+async function rawInsertId(client, sql, params = []) {
+  if (isPostgres) {
+    const pgSql = /\bRETURNING\b/i.test(sql) ? toPgSql(sql) : `${toPgSql(sql)} RETURNING id`;
+    const res = await client.query(pgSql, params);
+    return Number(res.rows[0]?.id);
+  }
+  const info = sqliteDb.prepare(sql).run(...params);
+  return Number(info.lastInsertRowid);
+}
+
+async function initPostgresSchema(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      phone TEXT DEFAULT '',
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'customer' CHECK(role IN ('customer', 'admin')),
+      created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS drinks (
+      id SERIAL PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      kannada_name TEXT DEFAULT '',
+      millet_type TEXT NOT NULL,
+      category TEXT NOT NULL,
+      price INTEGER NOT NULL,
+      volume_ml INTEGER NOT NULL DEFAULT 250,
+      short_desc TEXT NOT NULL,
+      description TEXT NOT NULL,
+      benefits TEXT NOT NULL,
+      ingredients TEXT NOT NULL,
+      nutrition_json TEXT NOT NULL,
+      tags_json TEXT NOT NULL,
+      image_url TEXT NOT NULL,
+      accent_color TEXT DEFAULT '#1B3B2B',
+      is_featured INTEGER NOT NULL DEFAULT 0,
+      in_stock INTEGER NOT NULL DEFAULT 1,
+      prep_time_min INTEGER NOT NULL DEFAULT 12,
+      created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+      id SERIAL PRIMARY KEY,
+      order_number TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      status TEXT NOT NULL DEFAULT 'pending_payment'
+        CHECK(status IN ('pending_payment', 'confirmed', 'preparing', 'out_for_delivery', 'delivered', 'cancelled')),
+      payment_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(payment_status IN ('pending', 'paid', 'failed', 'refunded')),
+      payment_method TEXT DEFAULT NULL,
+      subtotal INTEGER NOT NULL,
+      delivery_fee INTEGER NOT NULL,
+      gst_amount INTEGER NOT NULL,
+      total_amount INTEGER NOT NULL,
+      delivery_name TEXT NOT NULL,
+      delivery_phone TEXT NOT NULL,
+      delivery_address TEXT NOT NULL,
+      delivery_city TEXT NOT NULL DEFAULT 'Bengaluru',
+      delivery_pincode TEXT NOT NULL,
+      delivery_slot TEXT NOT NULL DEFAULT 'Express (35–45 mins)',
+      order_notes TEXT DEFAULT '',
+      estimated_delivery TEXT,
+      delivery_otp TEXT DEFAULT NULL,
+      delivery_otp_hash TEXT DEFAULT NULL,
+      delivery_otp_expires_at TEXT DEFAULT NULL,
+      delivery_otp_attempts INTEGER NOT NULL DEFAULT 0,
+      delivery_otp_channel TEXT DEFAULT '',
+      delivery_otp_sent_to TEXT DEFAULT '',
+      delivery_otp_status TEXT DEFAULT '',
+      delivery_otp_generated_at TEXT DEFAULT NULL,
+      delivery_otp_verified_at TEXT DEFAULT NULL,
+      created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+      updated_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS otp_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      default_channel TEXT NOT NULL DEFAULT 'auto',
+      otp_expiry_minutes INTEGER NOT NULL DEFAULT 30,
+      enable_email INTEGER NOT NULL DEFAULT 0,
+      smtp_host TEXT DEFAULT 'smtp.gmail.com',
+      smtp_port INTEGER NOT NULL DEFAULT 587,
+      smtp_user TEXT DEFAULT '',
+      smtp_pass TEXT DEFAULT '',
+      smtp_from_name TEXT DEFAULT 'Paka Kale Wellness Drinks',
+      enable_whatsapp INTEGER NOT NULL DEFAULT 0,
+      wa_phone_number_id TEXT DEFAULT '',
+      wa_access_token TEXT DEFAULT '',
+      wa_template_name TEXT DEFAULT '',
+      enable_sms INTEGER NOT NULL DEFAULT 0,
+      sms_provider TEXT DEFAULT 'fast2sms',
+      fast2sms_api_key TEXT DEFAULT '',
+      twilio_account_sid TEXT DEFAULT '',
+      twilio_auth_token TEXT DEFAULT '',
+      twilio_from_number TEXT DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_settings (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      business_name TEXT NOT NULL DEFAULT 'Paka Kale Wellness Drinks',
+      upi_id TEXT DEFAULT '',
+      bank_name TEXT DEFAULT '',
+      account_holder TEXT DEFAULT '',
+      account_number TEXT DEFAULT '',
+      ifsc_code TEXT DEFAULT '',
+      branch TEXT DEFAULT '',
+      enable_direct_upi INTEGER NOT NULL DEFAULT 1,
+      enable_bank_transfer INTEGER NOT NULL DEFAULT 1,
+      enable_demo_gateway INTEGER NOT NULL DEFAULT 1,
+      gateway_provider TEXT DEFAULT 'razorpay',
+      instructions TEXT DEFAULT 'Transfer the exact order amount and submit your 12-digit UTR / Reference number for instant verification.',
+      updated_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS order_items (
+      id SERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      drink_id INTEGER NOT NULL REFERENCES drinks(id),
+      drink_name TEXT NOT NULL,
+      millet_type TEXT NOT NULL,
+      size_label TEXT NOT NULL DEFAULT '250 ml',
+      sweetness TEXT NOT NULL DEFAULT 'Organic Jaggery',
+      unit_price INTEGER NOT NULL,
+      quantity INTEGER NOT NULL,
+      line_total INTEGER NOT NULL,
+      image_url TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS payments (
+      id SERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      transaction_ref TEXT NOT NULL UNIQUE,
+      method TEXT NOT NULL CHECK(method IN ('upi', 'card', 'netbanking', 'bank_transfer', 'direct_upi')),
+      provider_label TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'success' CHECK(status IN ('success', 'pending_verification', 'failed', 'refunded')),
+      masked_account TEXT DEFAULT '',
+      utr_number TEXT DEFAULT '',
+      verification_status TEXT DEFAULT 'verified',
+      paid_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+
+    CREATE TABLE IF NOT EXISTS order_status_history (
+      id SERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      status TEXT NOT NULL,
+      title TEXT NOT NULL,
+      note TEXT DEFAULT '',
+      updated_by TEXT DEFAULT 'System',
+      created_at TEXT NOT NULL DEFAULT to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+    );
+  `);
+
+  await client.query(`
+    INSERT INTO payment_settings (id, business_name, upi_id, bank_name, account_holder, account_number, ifsc_code, branch)
+    VALUES (1, 'Paka Kale Wellness Drinks', '', '', '', '', '', '')
+    ON CONFLICT (id) DO NOTHING
+  `);
+
+  await client.query(`
+    INSERT INTO otp_settings (id) VALUES (1)
+    ON CONFLICT (id) DO NOTHING
+  `);
+}
+
+function initSqliteSchema() {
+  sqliteDb.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -190,39 +440,39 @@ function initSchema() {
   `);
 
   // Safe migrations for existing SQLite databases created before OTP columns existed
-  const orderCols = db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name);
+  const orderCols = sqliteDb.prepare('PRAGMA table_info(orders)').all().map((c) => c.name);
   if (!orderCols.includes('delivery_otp')) {
-    db.exec('ALTER TABLE orders ADD COLUMN delivery_otp TEXT DEFAULT NULL;');
+    sqliteDb.exec('ALTER TABLE orders ADD COLUMN delivery_otp TEXT DEFAULT NULL;');
   }
   if (!orderCols.includes('delivery_otp_generated_at')) {
-    db.exec('ALTER TABLE orders ADD COLUMN delivery_otp_generated_at TEXT DEFAULT NULL;');
+    sqliteDb.exec('ALTER TABLE orders ADD COLUMN delivery_otp_generated_at TEXT DEFAULT NULL;');
   }
   if (!orderCols.includes('delivery_otp_verified_at')) {
-    db.exec('ALTER TABLE orders ADD COLUMN delivery_otp_verified_at TEXT DEFAULT NULL;');
+    sqliteDb.exec('ALTER TABLE orders ADD COLUMN delivery_otp_verified_at TEXT DEFAULT NULL;');
   }
 
-  const paymentCols = db.prepare('PRAGMA table_info(payments)').all().map((c) => c.name);
+  const paymentCols = sqliteDb.prepare('PRAGMA table_info(payments)').all().map((c) => c.name);
   if (!paymentCols.includes('utr_number')) {
-    db.exec("ALTER TABLE payments ADD COLUMN utr_number TEXT DEFAULT '';");
+    sqliteDb.exec("ALTER TABLE payments ADD COLUMN utr_number TEXT DEFAULT '';");
   }
   if (!paymentCols.includes('verification_status')) {
-    db.exec("ALTER TABLE payments ADD COLUMN verification_status TEXT DEFAULT 'verified';");
+    sqliteDb.exec("ALTER TABLE payments ADD COLUMN verification_status TEXT DEFAULT 'verified';");
   }
 
   // Ensure singleton payment_settings row exists
-  const settingsRow = db.prepare('SELECT id FROM payment_settings WHERE id = 1').get();
+  const settingsRow = sqliteDb.prepare('SELECT id FROM payment_settings WHERE id = 1').get();
   if (!settingsRow) {
-    db.prepare(`
+    sqliteDb.prepare(`
       INSERT INTO payment_settings (id, business_name, upi_id, bank_name, account_holder, account_number, ifsc_code, branch)
       VALUES (1, 'Paka Kale Wellness Drinks', '', '', '', '', '', '')
     `).run();
   }
 
   // Upgrade legacy payments table CHECK constraints if created earlier
-  const paySchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments'").get();
+  const paySchema = sqliteDb.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments'").get();
   if (paySchema?.sql && !paySchema.sql.includes('bank_transfer')) {
-    db.exec('PRAGMA foreign_keys = OFF;');
-    db.exec(`
+    sqliteDb.exec('PRAGMA foreign_keys = OFF;');
+    sqliteDb.exec(`
       CREATE TABLE payments_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         order_id INTEGER NOT NULL,
@@ -242,7 +492,7 @@ function initSchema() {
       DROP TABLE payments;
       ALTER TABLE payments_new RENAME TO payments;
     `);
-    db.exec('PRAGMA foreign_keys = ON;');
+    sqliteDb.exec('PRAGMA foreign_keys = ON;');
   }
 
   // Safe migrations for hashed OTP columns (never store plaintext OTP)
@@ -254,26 +504,26 @@ function initSchema() {
     ['delivery_otp_sent_to', "TEXT DEFAULT ''"],
     ['delivery_otp_status', "TEXT DEFAULT ''"],
   ];
-  const refreshedCols = db.prepare('PRAGMA table_info(orders)').all().map((c) => c.name);
+  const refreshedCols = sqliteDb.prepare('PRAGMA table_info(orders)').all().map((c) => c.name);
   for (const [col, def] of extraOtpCols) {
     if (!refreshedCols.includes(col)) {
-      db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def};`);
+      sqliteDb.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def};`);
     }
   }
 
   // Ensure singleton otp_settings row exists
-  const otpSettingsRow = db.prepare('SELECT id FROM otp_settings WHERE id = 1').get();
+  const otpSettingsRow = sqliteDb.prepare('SELECT id FROM otp_settings WHERE id = 1').get();
   if (!otpSettingsRow) {
-    db.prepare(`INSERT INTO otp_settings (id) VALUES (1)`).run();
+    sqliteDb.prepare(`INSERT INTO otp_settings (id) VALUES (1)`).run();
   }
 
   // Scrub any legacy plaintext delivery_otp values by hashing them immediately
-  const legacyPlain = db.prepare('SELECT id, delivery_otp FROM orders WHERE delivery_otp IS NOT NULL').all();
+  const legacyPlain = sqliteDb.prepare('SELECT id, delivery_otp FROM orders WHERE delivery_otp IS NOT NULL').all();
   for (const row of legacyPlain) {
     const salt = crypto.randomBytes(12).toString('hex');
     const hashed = crypto.scryptSync(String(row.delivery_otp), salt, 32).toString('hex');
     const exp = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    db.prepare(`
+    sqliteDb.prepare(`
       UPDATE orders
       SET delivery_otp_hash = COALESCE(delivery_otp_hash, ?),
           delivery_otp_expires_at = COALESCE(delivery_otp_expires_at, ?),
@@ -283,45 +533,45 @@ function initSchema() {
   }
 
   // Ensure any existing out_for_delivery seeded order has a hashed OTP ready (never plaintext)
-  const activeOut = db.prepare("SELECT id FROM orders WHERE status = 'out_for_delivery' AND delivery_otp_hash IS NULL").all();
+  const activeOut = sqliteDb.prepare("SELECT id FROM orders WHERE status = 'out_for_delivery' AND delivery_otp_hash IS NULL").all();
   for (const row of activeOut) {
     const otp = String(crypto.randomInt(100000, 1000000));
     const salt = crypto.randomBytes(12).toString('hex');
     const hashed = crypto.scryptSync(otp, salt, 32).toString('hex');
     const exp = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-    db.prepare(`
+    sqliteDb.prepare(`
       UPDATE orders
       SET delivery_otp_hash = ?,
           delivery_otp_expires_at = ?,
           delivery_otp_channel = 'email',
           delivery_otp_status = 'console_fallback',
-          delivery_otp_generated_at = datetime('now')
+          delivery_otp_generated_at = ?
       WHERE id = ?
-    `).run(`${salt}:${hashed}`, exp, row.id);
+    `).run(`${salt}:${hashed}`, exp, sqlNow(), row.id);
   }
 }
 
-function seedData() {
-  const userCount = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
-  if (userCount === 0) {
-    const insertUser = db.prepare(`
+async function seedData(client) {
+  const userCountRow = await rawGet(client, 'SELECT COUNT(*) as c FROM users');
+  if (Number(userCountRow?.c || 0) === 0) {
+    const userSql = `
       INSERT INTO users (name, email, phone, password_hash, role)
       VALUES (?, ?, ?, ?, ?)
-    `);
-    insertUser.run('Paka Kale Admin', 'admin@pakakale.com', '+91 98450 11001', hashPassword('Admin@123'), 'admin');
-    insertUser.run('Priya Sharma', 'priya@example.com', '+91 98801 44210', hashPassword('Customer@123'), 'customer');
-    insertUser.run('Arjun Kulkarni', 'arjun@example.com', '+91 97402 88315', hashPassword('Customer@123'), 'customer');
+    `;
+    await rawRun(client, userSql, ['Paka Kale Admin', 'admin@pakakale.com', '+91 98450 11001', hashPassword('Admin@123'), 'admin']);
+    await rawRun(client, userSql, ['Priya Sharma', 'priya@example.com', '+91 98801 44210', hashPassword('Customer@123'), 'customer']);
+    await rawRun(client, userSql, ['Arjun Kulkarni', 'arjun@example.com', '+91 97402 88315', hashPassword('Customer@123'), 'customer']);
   }
 
-  const drinkCount = db.prepare('SELECT COUNT(*) as c FROM drinks').get().c;
-  if (drinkCount === 0) {
-    const insertDrink = db.prepare(`
+  const drinkCountRow = await rawGet(client, 'SELECT COUNT(*) as c FROM drinks');
+  if (Number(drinkCountRow?.c || 0) === 0) {
+    const drinkSql = `
       INSERT INTO drinks (
         slug, name, kannada_name, millet_type, category, price, volume_ml,
         short_desc, description, benefits, ingredients, nutrition_json,
         tags_json, image_url, accent_color, is_featured, in_stock, prep_time_min
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    `;
 
     const drinks = [
       [
@@ -577,18 +827,18 @@ function seedData() {
     ];
 
     for (const d of drinks) {
-      insertDrink.run(...d);
+      await rawRun(client, drinkSql, d);
     }
   }
 
-  const orderCount = db.prepare('SELECT COUNT(*) as c FROM orders').get().c;
-  if (orderCount === 0) {
-    const priya = db.prepare('SELECT id FROM users WHERE email = ?').get('priya@example.com');
-    const arjun = db.prepare('SELECT id FROM users WHERE email = ?').get('arjun@example.com');
-    const allDrinks = db.prepare('SELECT id, name, millet_type, price, image_url FROM drinks').all();
+  const orderCountRow = await rawGet(client, 'SELECT COUNT(*) as c FROM orders');
+  if (Number(orderCountRow?.c || 0) === 0) {
+    const priya = await rawGet(client, 'SELECT id FROM users WHERE email = ?', ['priya@example.com']);
+    const arjun = await rawGet(client, 'SELECT id FROM users WHERE email = ?', ['arjun@example.com']);
+    const allDrinks = await rawAll(client, 'SELECT id, name, millet_type, price, image_url FROM drinks');
     const byName = Object.fromEntries(allDrinks.map((d) => [d.name, d]));
 
-    const createSample = ({
+    const createSample = async ({
       orderNumber, userId, status, paymentStatus, paymentMethod, providerLabel,
       maskedAccount, address, pincode, slot, items, minutesAgo, notes, history
     }) => {
@@ -605,55 +855,62 @@ function seedData() {
       const createdAt = new Date(Date.now() - minutesAgo * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
       const estDelivery = new Date(Date.now() + (status === 'delivered' ? -15 : 28) * 60 * 1000).toISOString();
 
-      const res = db.prepare(`
+      const orderId = await rawInsertId(
+        client,
+        `
         INSERT INTO orders (
           order_number, user_id, status, payment_status, payment_method,
           subtotal, delivery_fee, gst_amount, total_amount,
           delivery_name, delivery_phone, delivery_address, delivery_city, delivery_pincode,
           delivery_slot, order_notes, estimated_delivery, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        orderNumber, userId, status, paymentStatus, paymentMethod || null,
-        subtotal, deliveryFee, gstAmount, totalAmount,
-        userId === priya.id ? 'Priya Sharma' : 'Arjun Kulkarni',
-        userId === priya.id ? '+91 98801 44210' : '+91 97402 88315',
-        address, 'Bengaluru', pincode, slot, notes || '', estDelivery, createdAt, createdAt
+      `,
+        [
+          orderNumber, userId, status, paymentStatus, paymentMethod || null,
+          subtotal, deliveryFee, gstAmount, totalAmount,
+          userId === priya.id ? 'Priya Sharma' : 'Arjun Kulkarni',
+          userId === priya.id ? '+91 98801 44210' : '+91 97402 88315',
+          address, 'Bengaluru', pincode, slot, notes || '', estDelivery, createdAt, createdAt,
+        ]
       );
-      const orderId = Number(res.lastInsertRowid);
 
-      const insItem = db.prepare(`
+      const insItemSql = `
         INSERT INTO order_items (
           order_id, drink_id, drink_name, millet_type, size_label, sweetness,
           unit_price, quantity, line_total, image_url
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
+      `;
       for (const ci of computedItems) {
-        insItem.run(
+        await rawRun(client, insItemSql, [
           orderId, ci.drink.id, ci.drink.name, ci.drink.millet_type,
           ci.size || '250 ml', ci.sweetness || 'Organic Jaggery',
-          ci.unitPrice, ci.qty, ci.lineTotal, ci.drink.image_url
-        );
+          ci.unitPrice, ci.qty, ci.lineTotal, ci.drink.image_url,
+        ]);
       }
 
       if (paymentStatus === 'paid') {
         const ref = `TXN${orderNumber.replace(/[^0-9]/g, '')}PK${orderId}`;
-        db.prepare(`
+        await rawRun(
+          client,
+          `
           INSERT INTO payments (order_id, transaction_ref, method, provider_label, amount, status, masked_account, paid_at)
           VALUES (?, ?, ?, ?, ?, 'success', ?, ?)
-        `).run(orderId, ref, paymentMethod, providerLabel, totalAmount, maskedAccount, createdAt);
+        `,
+          [orderId, ref, paymentMethod, providerLabel, totalAmount, maskedAccount, createdAt]
+        );
       }
 
-      const insHist = db.prepare(`
+      const insHistSql = `
         INSERT INTO order_status_history (order_id, status, title, note, updated_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
-      `);
+      `;
       for (const h of history) {
         const ts = new Date(Date.now() - h.minsAgo * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
-        insHist.run(orderId, h.status, h.title, h.note, h.by, ts);
+        await rawRun(client, insHistSql, [orderId, h.status, h.title, h.note, h.by, ts]);
       }
     };
 
-    createSample({
+    await createSample({
       orderNumber: 'PK-2026-1001',
       userId: priya.id,
       status: 'delivered',
@@ -679,7 +936,7 @@ function seedData() {
       ]
     });
 
-    createSample({
+    await createSample({
       orderNumber: 'PK-2026-1002',
       userId: priya.id,
       status: 'out_for_delivery',
@@ -704,7 +961,7 @@ function seedData() {
       ]
     });
 
-    createSample({
+    await createSample({
       orderNumber: 'PK-2026-1003',
       userId: arjun.id,
       status: 'preparing',
@@ -728,7 +985,7 @@ function seedData() {
       ]
     });
 
-    createSample({
+    await createSample({
       orderNumber: 'PK-2026-1004',
       userId: arjun.id,
       status: 'confirmed',
@@ -751,7 +1008,7 @@ function seedData() {
       ]
     });
 
-    createSample({
+    await createSample({
       orderNumber: 'PK-2026-1005',
       userId: priya.id,
       status: 'pending_payment',
@@ -770,13 +1027,93 @@ function seedData() {
       ]
     });
   }
+
+  if (isPostgres) {
+    // Ensure out_for_delivery seeded order has a hashed OTP ready (never plaintext)
+    const activeOut = await rawAll(
+      client,
+      "SELECT id FROM orders WHERE status = 'out_for_delivery' AND delivery_otp_hash IS NULL"
+    );
+    for (const row of activeOut) {
+      const otp = String(crypto.randomInt(100000, 1000000));
+      const salt = crypto.randomBytes(12).toString('hex');
+      const hashed = crypto.scryptSync(otp, salt, 32).toString('hex');
+      const exp = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      await rawRun(
+        client,
+        `
+        UPDATE orders
+        SET delivery_otp_hash = ?,
+            delivery_otp_expires_at = ?,
+            delivery_otp_channel = 'email',
+            delivery_otp_status = 'console_fallback',
+            delivery_otp_generated_at = ?
+        WHERE id = ?
+      `,
+        [`${salt}:${hashed}`, exp, sqlNow(), row.id]
+      );
+    }
+  }
 }
 
-initSchema();
-seedData();
+let readyPromise = null;
+
+async function ensureDbReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      if (isPostgres) {
+        const client = await pool.connect();
+        try {
+          await client.query('SELECT pg_advisory_lock(847291)');
+          try {
+            await initPostgresSchema(client);
+            await seedData(client);
+          } finally {
+            await client.query('SELECT pg_advisory_unlock(847291)');
+          }
+        } finally {
+          client.release();
+        }
+      } else {
+        initSqliteSchema();
+        await seedData(null);
+      }
+    })().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  return readyPromise;
+}
+
+async function queryAll(sql, params = []) {
+  await ensureDbReady();
+  return rawAll(pool, sql, params);
+}
+
+async function queryOne(sql, params = []) {
+  await ensureDbReady();
+  return rawGet(pool, sql, params);
+}
+
+async function execute(sql, params = []) {
+  await ensureDbReady();
+  return rawRun(pool, sql, params);
+}
+
+async function insertAndGetId(sql, params = []) {
+  await ensureDbReady();
+  return rawInsertId(pool, sql, params);
+}
 
 module.exports = {
-  db,
+  isPostgres,
+  sqlNow,
+  ensureDbReady,
+  queryAll,
+  queryOne,
+  execute,
+  insertAndGetId,
   hashPassword,
   verifyPassword,
 };

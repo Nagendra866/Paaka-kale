@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { queryAll, queryOne } = require('../db');
 
 const STATUS_META = {
   pending_payment: {
@@ -116,37 +117,48 @@ function formatDrink(row) {
   };
 }
 
-function hydrateOrder(db, orderRow) {
+async function hydrateOrder(orderRow) {
   if (!orderRow) return null;
-  const items = db.prepare(`
-    SELECT id, drink_id as drinkId, drink_name as drinkName, millet_type as milletType,
-           size_label as sizeLabel, sweetness, unit_price as unitPrice,
-           quantity, line_total as lineTotal, image_url as imageUrl
-    FROM order_items
-    WHERE order_id = ?
-    ORDER BY id ASC
-  `).all(orderRow.id);
-
-  const payment = db.prepare(`
-    SELECT id, transaction_ref as transactionRef, method, provider_label as providerLabel,
-           amount, status, masked_account as maskedAccount, utr_number as utrNumber,
-           verification_status as verificationStatus, paid_at as paidAt
-    FROM payments
-    WHERE order_id = ?
-    ORDER BY id DESC
-    LIMIT 1
-  `).get(orderRow.id);
-
-  const history = db.prepare(`
-    SELECT id, status, title, note, updated_by as updatedBy, created_at as createdAt
-    FROM order_status_history
-    WHERE order_id = ?
-    ORDER BY id ASC
-  `).all(orderRow.id);
-
-  const customer = db.prepare(`
-    SELECT id, name, email, phone FROM users WHERE id = ?
-  `).get(orderRow.user_id);
+  const [items, payment, history, customer] = await Promise.all([
+    queryAll(
+      `
+      SELECT id, drink_id AS "drinkId", drink_name AS "drinkName", millet_type AS "milletType",
+             size_label AS "sizeLabel", sweetness, unit_price AS "unitPrice",
+             quantity, line_total AS "lineTotal", image_url AS "imageUrl"
+      FROM order_items
+      WHERE order_id = ?
+      ORDER BY id ASC
+    `,
+      [orderRow.id]
+    ),
+    queryOne(
+      `
+      SELECT id, transaction_ref AS "transactionRef", method, provider_label AS "providerLabel",
+             amount, status, masked_account AS "maskedAccount", utr_number AS "utrNumber",
+             verification_status AS "verificationStatus", paid_at AS "paidAt"
+      FROM payments
+      WHERE order_id = ?
+      ORDER BY id DESC
+      LIMIT 1
+    `,
+      [orderRow.id]
+    ),
+    queryAll(
+      `
+      SELECT id, status, title, note, updated_by AS "updatedBy", created_at AS "createdAt"
+      FROM order_status_history
+      WHERE order_id = ?
+      ORDER BY id ASC
+    `,
+      [orderRow.id]
+    ),
+    queryOne(
+      `
+      SELECT id, name, email, phone FROM users WHERE id = ?
+    `,
+      [orderRow.user_id]
+    ),
+  ]);
 
   return {
     id: orderRow.id,
